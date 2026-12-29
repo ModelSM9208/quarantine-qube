@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Scan and forward to tts
+Comment=Scan everything in QubesIncoming, then forward clean files to the tts qube
+Exec=env QFORWARD_PAUSE=1 /home/user/.local/bin/qforward tts
+Terminal=true
+Categories=Utility;

@@ -1,0 +1,11 @@
+# fetch and verify these yourself; never commit them
+*.zip
+*.yar
+*.yarc
+*.cvd
+*.cld
+# local output and archives
+qforward.log
+*.tar.gz
+*.sig
+*.sig.*

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# yara-update: verify, compile, test and install a YARA Forge release.
+#   yara-update ZIP SHA256     hash copied by hand from the release page
+#   yara-update --recompile    rebuild installed rules after a yara upgrade
+set -euo pipefail
+umask 022
+
+DIR=/usr/share/yara-rules
+die() { echo "yara-update: $*" >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || die "run as root"
+
+mkdir -p "$DIR"
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"; rm -f -- "$DIR"/.new.yar "$DIR"/.new.yarc' EXIT
+
+if [ "$#" -eq 1 ] && [ "$1" = "--recompile" ]; then
+  mapfile -t found < <(find "$DIR" -maxdepth 1 -type f -name '*.yar')
+elif [ "$#" -eq 2 ]; then
+  want=${2#sha256:}; want=${want,,}
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "second argument is not a SHA-256"
+  cp -- "$1" "$work/rules.zip"
+  got=$(sha256sum < "$work/rules.zip" | cut -d' ' -f1)
+  [ "$got" = "$want" ] || die "HASH MISMATCH, nothing changed. got $got"
+  unzip -q "$work/rules.zip" -d "$work/unpacked"
+  mapfile -t found < <(find "$work/unpacked" -type f -name '*.yar')
+else
+  die "usage: yara-update ZIP SHA256 | --recompile"
+fi
+[ "${#found[@]}" -eq 1 ] || die "expected one .yar file, found ${#found[@]}"
+src=${found[0]}
+
+# Header text becomes part of a filename: accept only exact, known formats.
+header=$(head -n 20 "$src")
+field() { sed -n "s/^ \* $1: *\([^ ]*\) *\$/\1/p" <<< "$header"; }
+tier=$(field "Name")
+released=$(field "Creation Date")
+[[ "$tier" =~ ^(core|extended|full)$ ]] || die "unexpected tier: '$tier'"
+[[ "$released" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "unexpected date: '$released'"
+date -d "$released" +%s > /dev/null || die "not a real date: $released"
+
+echo "Compiling $tier rules released $released..."
+yarac "$src" "$work/new.yarc" || die "compile failed, nothing changed"
+out=$(yara -C "$work/new.yarc" /etc/hosts) || die "test scan failed, nothing changed"
+[ -z "$out" ] || die "rules match /etc/hosts, nothing changed: $out"
+
+# Install the new pair, then remove every other rules file.
+name="forge-$tier-$released"
+install -m 0644 "$src" "$DIR/.new.yar"
+install -m 0644 "$work/new.yarc" "$DIR/.new.yarc"
+mv -f "$DIR/.new.yar" "$DIR/$name.yar"
+mv -f "$DIR/.new.yarc" "$DIR/$name.yarc"
+find "$DIR" -maxdepth 1 -type f \( -name '*.yar' -o -name '*.yarc' \) \
+  ! -name "$name.yar" ! -name "$name.yarc" -delete
+
+echo "Installed:"
+ls -l "$DIR"

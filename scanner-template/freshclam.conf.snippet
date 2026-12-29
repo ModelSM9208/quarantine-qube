@@ -1,0 +1,13 @@
+# scanner-template: set these in /etc/freshclam.conf, and make sure any line
+# reading just "Example" is commented out.
+
+# A template has no network. This is the Qubes updates proxy, the same one dnf
+# uses (check with: grep -i proxy /etc/dnf/dnf.conf).
+HTTPProxyServer 127.0.0.1
+HTTPProxyPort 8082
+
+# A log is the only reliable proof that a run happened: when signatures are
+# already current, no file changes. The folder must exist and be writable by
+# the user freshclam runs as.
+UpdateLogFile /var/log/freshclam/freshclam.log
+LogTime yes

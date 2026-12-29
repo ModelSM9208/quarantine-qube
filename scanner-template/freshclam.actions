@@ -1,0 +1,5 @@
+# scanner-template: /etc/dnf/libdnf5-plugins/actions.d/freshclam.actions
+# Backup only: refresh ClamAV signatures after every dnf transaction, in case
+# the manual run is forgotten. It does not fire when dnf has nothing to do.
+# The filename must end in ".actions" (with the s) or dnf ignores it silently.
+post_transaction:::enabled=host-only:/usr/bin/freshclam

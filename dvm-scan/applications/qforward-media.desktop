@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Scan and forward to media
+Comment=Scan everything in QubesIncoming, then forward clean files to the media qube
+Exec=env QFORWARD_PAUSE=1 /home/user/.local/bin/qforward media
+Terminal=true
+Categories=Utility;

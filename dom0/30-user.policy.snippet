@@ -1,0 +1,34 @@
+# dom0: add these lines to /etc/qubes/policy.d/30-user.policy by hand.
+# First match wins: keep every allow/ask line above the deny that would catch it.
+# Keep a second dom0 terminal open while editing, and run qubes-policy-lint
+# before testing: a policy file that fails to parse breaks qrexec widely,
+# clipboard included.
+#
+# "media" stands for a destination. For each one you add, repeat its lines and
+# add its name to the allow-list in qforward.
+
+# service        arg  source       target       action
+# --- the two hops -----------------------------------------------------------
+qubes.Filecopy   *    downloader   quarantine   allow
+qubes.Filecopy   *    downloader   @default     ask    default_target=quarantine
+qubes.Filecopy   *    quarantine   media        ask
+
+# --- nothing leaves the pipeline any other way ------------------------------
+qubes.Filecopy   *    downloader   @anyvm       deny
+qubes.Filecopy   *    quarantine   @anyvm       deny
+
+# --- nothing enters it any other way ----------------------------------------
+qubes.Filecopy   *    @anyvm       quarantine   deny
+qubes.Filecopy   *    @anyvm       media        deny
+
+# --- "open in qube" is a second way to move a file: close it too ------------
+qubes.OpenInVM   *    downloader   @anyvm       deny
+qubes.OpenInVM   *    quarantine   @anyvm       deny
+qubes.OpenInVM   *    @anyvm       downloader   deny
+qubes.OpenInVM   *    @anyvm       quarantine   deny
+qubes.OpenInVM   *    @anyvm       media        deny
+
+# --- optional: a destination that only receives -----------------------------
+# Stops media sending files on. Leave out if it has to hand files to another qube.
+qubes.Filecopy   *    media        @anyvm       deny
+qubes.OpenInVM   *    media        @anyvm       deny

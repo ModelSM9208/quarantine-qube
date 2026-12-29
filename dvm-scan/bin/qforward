@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# qforward: scan files with ClamAV, then YARA; forward the clean ones to DEST
+# in ONE qvm-copy-to-vm call (one dom0 dialog for the whole batch).
+#
+# Usage: qforward DEST [FILE...]
+#   DEST must be on the allow-list below (and have a matching dom0 policy line).
+#   No FILEs: takes every file in ~/QubesIncoming/*/ , hidden ones included.
+#   Keep one downloader session per destination, so the batch is only what
+#   you meant to send.
+#   If any file fails, the failures are listed and you are asked whether to
+#   forward the clean files anyway [y/N]. Anything but y/Y, or no terminal
+#   to ask on, refuses the whole batch.
+#
+# Exit: 0 everything forwarded
+#       1 anything refused, declined, denied or cancelled
+#       2 refused before scanning (usage, destination, rules, nothing to do)
+#
+# Guards against operator mistakes. NOT a security boundary: a compromised
+# quarantine can bypass this. dom0 policy and its 'ask' dialog are the gate.
+#
+# Every string that came from outside (filenames, scanner output) is printed
+# only after non-printable bytes are replaced with '?', so a hostile filename
+# can't inject terminal escape sequences.
+#
+# Launcher: set QFORWARD_PAUSE=1 to keep the terminal open at the end.
+
+set -u
+shopt -s nullglob
+export LC_ALL=C        # byte-wise [:print:]: anything non-ASCII prints as '?'
+
+QSCAN="$HOME/.local/bin/qscan"
+RULES_DIR="/usr/share/yara-rules"  # fixed: never take from input
+MAX_RULE_AGE=30                    # days since the YARA Forge release
+LOG="$HOME/qforward.log"           # wiped when quarantine shuts down
+INCOMING="$HOME/QubesIncoming"
+YERR=$(mktemp)                     # YARA stderr, printed only after cleaning
+CLAMPRE=$(mktemp)                  # empty file for the ClamAV pre-flight
+
+# --- helpers ---------------------------------------------------------------
+safe()         { local s=$1; printf '%s' "${s//[^[:print:]]/?}"; }
+clean_stream() { tr -c '[:print:]\n' '?'; }
+log()          { printf '%s %s\n' "$(date '+%F %T')" "$*" | tee -a "$LOG"; }
+refuse_early() { log "REFUSE ALL ($*)"; exit 2; }
+
+on_exit() {
+  local rc=$?
+  rm -f "$YERR" "$CLAMPRE"
+  if [ "${QFORWARD_PAUSE:-0}" = 1 ] && [ -t 0 ]; then
+    read -r -p "Done (exit $rc). Press Enter to close. " _ || true
+  fi
+  exit "$rc"
+}
+trap on_exit EXIT
+
+# --- arguments -------------------------------------------------------------
+if [ "$#" -lt 1 ]; then
+  echo "usage: qforward DEST [FILE...]" >&2
+  exit 2
+fi
+DEST=$1
+shift
+
+# Allow-list. Adding a destination is a deliberate edit, made together with
+# its dom0 qubes.Filecopy policy line.
+case "$DEST" in
+  tts|media) ;;
+  *) echo "qforward: '$(safe "$DEST")' is not an allowed destination (tts, media)" >&2
+     exit 2 ;;
+esac
+
+if [ "$#" -eq 0 ]; then
+  shopt -s dotglob     # a hidden file must be scanned, not silently skipped
+  set -- "$INCOMING"/*/*
+  shopt -u dotglob
+  [ "$#" -gt 0 ] || refuse_early "nothing to forward: $INCOMING is empty"
+  echo "No files given: taking all $# item(s) from $INCOMING"
+fi
+
+# --- YARA rules: exactly one dated file, and it must be recent -------------
+rules=("$RULES_DIR"/forge-*.yarc)
+[ "${#rules[@]}" -eq 1 ] || refuse_early "expected 1 YARA rules file, found ${#rules[@]}"
+RULES=${rules[0]}
+name=$(basename "$RULES" .yarc)
+released=${name: -10}
+[[ "$released" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || refuse_early "no date in rules filename: $name"
+released_s=$(date -d "$released" +%s) || refuse_early "invalid rules date: $released"
+age=$(( ($(date +%s) - released_s) / 86400 ))
+[ "$age" -ge 0 ] || refuse_early "YARA rules dated in the future: $released"
+[ "$age" -le "$MAX_RULE_AGE" ] || refuse_early "YARA rules are $age days old, limit $MAX_RULE_AGE"
+echo "YARA rules: $name ($age days old)"
+
+# --- ClamAV pre-flight: signature age and scanner health are properties of
+# the whole run, not of each file. Scan one empty file with the real flags
+# (qscan includes --fail-if-cvd-older-than); anything but exit 0 refuses
+# the batch before a single real file is touched.
+clam_pre=$("$QSCAN" --no-summary "$CLAMPRE" 2>&1)
+clam_pre_rc=$?
+if [ "$clam_pre_rc" -ne 0 ]; then
+  printf '%s\n' "$clam_pre" | clean_stream >&2
+  refuse_early "ClamAV pre-flight failed (exit $clam_pre_rc): update signatures in scanner-template, shut it down, restart quarantine"
+fi
+echo "ClamAV: pre-flight OK (signatures fresh, scanner working)"
+echo "Destination: $DEST"
+
+# --- scan everything, collect two lists ------------------------------------
+clean=()        # real paths, for qvm-copy-to-vm
+clean_sum=()    # SHA-256 at scan time, same order as clean
+clean_show=()   # cleaned names + hashes, for display
+failed=()       # cleaned names + reasons, for display
+declare -A seen=()
+
+for arg in "$@"; do
+  # Filenames come from an untrusted source: never let one start with '-'.
+  case "$arg" in /*) f="$arg" ;; *) f="./$arg" ;; esac
+  s=$(safe "$f")
+  why=""
+  before=""
+
+  if [ -L "$f" ] || [ ! -f "$f" ]; then
+    why="not a regular file"
+  else
+    # Files land flat in the destination: two with the same name is ambiguous.
+    base=$(basename -- "$f")
+    if [ -n "${seen["$base"]+x}" ]; then
+      why="duplicate filename in batch"
+    fi
+    seen["$base"]=1
+  fi
+
+  if [ -z "$why" ]; then
+    before=$(sha256sum < "$f" | cut -d' ' -f1)
+    echo "--- scanning: $s"
+
+    "$QSCAN" --no-summary "$f" 2>&1 | clean_stream
+    clam_rc=${PIPESTATUS[0]}
+
+    # YARA exits 0 even on a match, so both its output and exit code matter.
+    yara_out=""
+    yara_rc=0
+    if [ "$clam_rc" -eq 0 ]; then
+      yara_out=$(yara -C "$RULES" "$f" 2>"$YERR")
+      yara_rc=$?
+      [ -s "$YERR" ] && clean_stream < "$YERR" >&2
+    fi
+
+    after=$(sha256sum < "$f" | cut -d' ' -f1)
+
+    if [ "$before" != "$after" ]; then
+      why="file changed during scan"
+    elif [ "$clam_rc" -eq 1 ]; then
+      why="ClamAV: detection or limit exceeded"
+    elif [ "$clam_rc" -ne 0 ]; then
+      why="ClamAV: scanner error or file of 2 GB and up, exit $clam_rc"
+    elif [ "$yara_rc" -ne 0 ]; then
+      why="YARA: scanner error, exit $yara_rc"
+    elif [ -n "$yara_out" ]; then
+      names=$(printf '%s\n' "$yara_out" | cut -d' ' -f1 | sort -u | paste -sd, - | clean_stream)
+      why="YARA match: $names"
+    fi
+  fi
+
+  if [ -n "$why" ]; then
+    log "REFUSE ($why): $s${before:+ sha256=$before}"
+    failed+=("$s: $why")
+  else
+    log "CLEAN: $s sha256=$before"
+    clean+=("$f")
+    clean_sum+=("$before")
+    clean_show+=("$s  sha256=$before")
+  fi
+done
+
+# --- decide ----------------------------------------------------------------
+nc=${#clean[@]}
+nf=${#failed[@]}
+
+echo
+echo "=== $nc clean, $nf refused, destination: $DEST ==="
+if [ "$nc" -gt 0 ]; then
+  echo "Clean:"
+  printf '  %s\n' "${clean_show[@]}"
+fi
+if [ "$nf" -gt 0 ]; then
+  echo "Refused:"
+  printf '  %s\n' "${failed[@]}"
+fi
+
+if [ "$nc" -eq 0 ]; then
+  log "REFUSE ALL (no clean files)"
+  exit 1
+fi
+
+if [ "$nf" -gt 0 ]; then
+  if [ ! -t 0 ]; then
+    log "REFUSE ALL ($nf failed, no terminal to ask on)"
+    exit 1
+  fi
+  ans=""
+  read -r -p "Forward the $nc clean file(s) to $DEST anyway? [y/N] " ans || ans=""
+  case "$ans" in
+    y|Y) log "OPERATOR: forwarding clean files only ($nf refused)" ;;
+    *)   log "REFUSE ALL (operator declined; $nf failed)"; exit 1 ;;
+  esac
+fi
+
+# --- re-check: the batch scan and the prompt can take minutes. Forward only
+# the exact bytes that were scanned; any change refuses the whole batch.
+for i in "${!clean[@]}"; do
+  now=$(sha256sum < "${clean[$i]}" | cut -d' ' -f1)
+  if [ -L "${clean[$i]}" ] || [ "$now" != "${clean_sum[$i]}" ]; then
+    log "REFUSE ALL (changed after its scan: $(safe "${clean[$i]}"))"
+    exit 1
+  fi
+done
+
+# --- forward: one call, one dom0 dialog ------------------------------------
+log "FORWARDING $nc file(s) to $DEST"
+qvm-copy-to-vm "$DEST" "${clean[@]}" 2>&1 | clean_stream
+copy_rc=${PIPESTATUS[0]}
+if [ "$copy_rc" -ne 0 ]; then
+  log "FAILED to forward (denied or cancelled, exit $copy_rc)"
+  exit 1
+fi
+log "FORWARDED $nc file(s) to $DEST"
+
+[ "$nf" -eq 0 ] && exit 0
+exit 1

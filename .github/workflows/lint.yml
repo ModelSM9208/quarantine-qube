@@ -1,0 +1,21 @@
+name: lint and test
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      # Pinned to a commit: a tag can be moved, a commit hash can't.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: install the real scanners
+        run: sudo apt-get update -q && sudo apt-get install -y -q clamav yara desktop-file-utils
+      - name: shellcheck
+        run: shellcheck -S warning dvm-scan/bin/* scanner-template/yara-update tests/*.sh
+      - name: desktop entries
+        run: desktop-file-validate dvm-scan/applications/*.desktop
+      - name: qforward tests
+        run: tests/test-qforward.sh

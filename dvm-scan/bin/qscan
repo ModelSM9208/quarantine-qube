@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# qscan: clamscan with the quarantine pipeline's limits and alerts.
+# The only copy of the scan flags; qforward calls this.
+#
+# Exit: 0 clean, 1 something was flagged, 2 error (stale signatures included).
+
+# Unpack on disk: Qubes fixes /tmp at a 1 GB RAM disk, too small for this.
+SCANTMP="$HOME/clamavtmp"
+mkdir -p "$SCANTMP" || exit 2
+
+exec clamscan -r \
+  --max-filesize=2G \
+  --max-scansize=4G \
+  --max-recursion=17 \
+  --max-files=10000 \
+  --max-scantime=0 \
+  --tempdir="$SCANTMP" \
+  --alert-encrypted \
+  --alert-broken-media \
+  --alert-macros \
+  --alert-exceeds-max \
+  --fail-if-cvd-older-than=3 \
+  "$@"
