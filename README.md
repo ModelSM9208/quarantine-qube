@@ -209,6 +209,7 @@ chmod +x ~/.local/bin/qscan ~/.local/bin/qforward
 Shut `dvm-scan` down and restart `quarantine`. For the menu entries, run `qvm-sync-appmenus dvm-scan` in dom0 and add them in `quarantine`'s settings. If a launcher doesn't open a terminal, change its line to `Exec=xterm -e env QFORWARD_PAUSE=1 /home/user/.local/bin/qforward <destination>`.
 
 `qforward` only accepts destinations on its own list, `tts` and `media` as shipped. Change the `case` line near the top to match yours.
+[tts qube](https://github.com/ModelSM9208/tts-qube)
 
 **Only start `dvm-scan` to change its configuration.** Never open a downloaded file there: whatever happens to it is copied into every future `quarantine`.
 
